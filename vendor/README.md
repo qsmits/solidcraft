@@ -102,6 +102,24 @@ SolidCraft changes to egui and eframe:
   next frame: on Wayland a window that gets no frames (off-screen, on another workspace) otherwise
   stalled each request for up to a second. Normal redraws still paint.
 
+- `crates/egui/src/widgets/drag_value.rs` (`EditState::rendered`, `commit_text`): a `DragValue`
+  that is left without typing (Tab, Enter, Escape, a click elsewhere, `surrender_focus`) keeps
+  its value bit for bit and reports no change. Upstream parses the text it rendered when the
+  editing began and writes it back on focus loss, so a value with more precision than it shows
+  became its rounded display text (`12.345678901` became `12.3457`; 0.1 mm shown in inches
+  became 0.09906 mm), and `changed()` was true as for a typed edit. The edit state now keeps the
+  rendered text and the exact value it stood for: text that still equals it writes that value,
+  and nothing when the value is still that; other text is parsed and clamped as upstream.
+  Typed edits, drags, Up/Down steps and AccessKit actions are unchanged. All of the kit's number
+  and length fields get it (`number_field`, `number_field_preserving`, `compact_number_field`,
+  `length_field`, `bounded_length_field`). Tests:
+  `leaving_an_untouched_field_keeps_its_value_bit_for_bit`,
+  `a_typed_value_applies_when_the_field_is_left`, `text_that_does_not_parse_keeps_the_value`,
+  `retyping_the_rendered_text_restores_the_exact_value` (egui) and
+  `leaving_a_number_field_without_typing_keeps_its_exact_value`,
+  `a_typed_number_still_applies_when_the_field_is_left`,
+  `an_untouched_field_over_a_converted_copy_keeps_the_stored_value` (`crates/ui-kit`).
+
 - `crates/egui/src/data/input/pointer_button.rs`, `crates/egui-winit/src/lib.rs`,
   `crates/eframe/src/web/input.rs`: mice with more than five buttons. `PointerButton` has
   `Extra3` to `Extra13` (buttons 6 to 16; `NUM_POINTER_BUTTONS` is 16), `PointerButton::ALL`,

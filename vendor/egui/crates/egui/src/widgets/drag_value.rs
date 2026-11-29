@@ -41,6 +41,38 @@ struct EditState {
     /// If the value has changed since then it was changed by something other than
     /// this widget, and `text` is stale and must not be written back to the value.
     value: f64,
+
+    /// SolidCraft: the text the widget rendered when the editing began, and the exact value
+    /// it stood for. While `text` still equals it, the person has not typed anything, so it
+    /// stands for that value, not for the rounded number it parses to.
+    rendered: Option<(String, f64)>,
+}
+
+/// SolidCraft: writes the value `text` stands for when it is committed.
+///
+/// Text that still equals what the widget rendered when the editing began writes the value it
+/// was rendered from, bit for bit, and nothing at all when the value still is that. Leaving an
+/// untouched field (Tab, Enter, Escape, a click elsewhere) then neither rounds the value to its
+/// display text nor reports a change. Other text is parsed and clamped to `range`, as upstream.
+fn commit_text(
+    get_set_value: &mut GetSetValue<'_>,
+    custom_parser: Option<&NumParser<'_>>,
+    range: RangeInclusive<f64>,
+    text: &str,
+    rendered: Option<&(String, f64)>,
+) {
+    if let Some((rendered_text, rendered_value)) = rendered
+        && rendered_text == text
+    {
+        if get(get_set_value).to_bits() != rendered_value.to_bits() {
+            set(get_set_value, *rendered_value);
+        }
+        return;
+    }
+    if let Some(parsed_value) = parse(custom_parser, text) {
+        // User edits always clamps:
+        set(get_set_value, clamp_value_to_range(parsed_value, range));
+    }
 }
 
 /// A numeric value that you can change by dragging the number. More compact than a [`crate::Slider`].
@@ -533,28 +565,35 @@ impl Widget for DragValue<'_> {
             let edit_state = ui.data_mut(|data| data.remove_temp::<EditState>(id));
             // Ignore the text if the value was changed by something else while we were editing it,
             // or we would revert that change.
-            if let Some(value_text) = edit_state
-                .filter(|edit_state| edit_state.value == old_value)
-                .map(|edit_state| edit_state.text)
+            if let Some(edit_state) = edit_state.filter(|edit_state| edit_state.value == old_value)
             {
                 // We were editing the value as text last frame, but lost focus.
                 // Make sure we applied the last text value:
-                let parsed_value = parse(custom_parser.as_ref(), &value_text);
-                if let Some(mut parsed_value) = parsed_value {
-                    // User edits always clamps:
-                    parsed_value = clamp_value_to_range(parsed_value, range.clone());
-                    set(&mut get_set_value, parsed_value);
-                }
+                // SolidCraft: through `commit_text`, so untouched text keeps the value.
+                commit_text(
+                    &mut get_set_value,
+                    custom_parser.as_ref(),
+                    range.clone(),
+                    &edit_state.text,
+                    edit_state.rendered.as_ref(),
+                );
             }
         }
 
         let mut response = if is_kb_editing {
             // Keep editing the text from last frame, unless the value was changed by
             // something else in the meantime, in which case the text is stale.
-            let mut value_text = ui
+            // SolidCraft: a new edit also remembers the text it starts from (`rendered`).
+            let (mut value_text, rendered) = ui
                 .data_mut(|data| data.remove_temp::<EditState>(id))
                 .filter(|edit_state| edit_state.value == old_value)
-                .map_or_else(|| value_text.clone(), |edit_state| edit_state.text);
+                .map_or_else(
+                    || {
+                        let rendered = (value_text.clone(), get(&mut get_set_value));
+                        (value_text.clone(), Some(rendered))
+                    },
+                    |edit_state| (edit_state.text, edit_state.rendered),
+                );
             let mut response = ui.add(
                 TextEdit::singleline(&mut value_text)
                     .with_classes(classes)
@@ -579,12 +618,14 @@ impl Widget for DragValue<'_> {
                 response.lost_focus() && !ui.input(|i| i.key_pressed(Key::Escape))
             };
             if update {
-                let parsed_value = parse(custom_parser.as_ref(), &value_text);
-                if let Some(mut parsed_value) = parsed_value {
-                    // User edits always clamps:
-                    parsed_value = clamp_value_to_range(parsed_value, range.clone());
-                    set(&mut get_set_value, parsed_value);
-                }
+                // SolidCraft: through `commit_text`, so untouched text keeps the value.
+                commit_text(
+                    &mut get_set_value,
+                    custom_parser.as_ref(),
+                    range.clone(),
+                    &value_text,
+                    rendered.as_ref(),
+                );
             }
             // The `TextEdit` reports every keystroke as a change, but the `DragValue`
             // has only changed if its value did, which is checked further down.
@@ -595,6 +636,7 @@ impl Widget for DragValue<'_> {
             let edit_state = EditState {
                 text: value_text,
                 value: get(&mut get_set_value),
+                rendered,
             };
             ui.data_mut(|data| data.insert_temp(id, edit_state));
             response
@@ -850,5 +892,224 @@ mod tests {
             Some(-1.23),
             "Should handle special minus character (https://www.compart.com/en/unicode/U+2212)"
         );
+    }
+
+    /// SolidCraft: how a focused [`super::DragValue`] is left in
+    /// `leaving_an_untouched_field_keeps_its_value_bit_for_bit`.
+    #[derive(Clone, Copy, Debug)]
+    enum Leave {
+        Tab,
+        Enter,
+        Escape,
+        Surrender,
+        ClickAway,
+    }
+
+    /// SolidCraft: one field and a button beside it; returns the value, how often the setter
+    /// was called and whether any frame reported a change.
+    fn focus_and_leave(
+        start: f64,
+        speed: f64,
+        typed: Option<&str>,
+        leave: Leave,
+        update_while_editing: bool,
+    ) -> (f64, usize, bool) {
+        use crate::{
+            CentralPanel, Context, Event, Id, Key, Modifiers, PointerButton, RawInput, pos2,
+        };
+
+        let ctx = Context::default();
+        let mut value = start;
+        let mut sets = 0;
+        let changed = core::cell::Cell::new(false);
+        let id = core::cell::Cell::new(Id::NULL);
+        let mut time = 0.0;
+        let mut frame = |events: Vec<Event>| {
+            time += 0.1;
+            let input = RawInput {
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            let out = ctx.run_ui(input, |ui| {
+                CentralPanel::default().show(ui, |ui| {
+                    let field = super::DragValue::from_get_set(|new| {
+                        if let Some(new) = new {
+                            sets += 1;
+                            value = new;
+                        }
+                        value
+                    })
+                    .speed(speed)
+                    .range(0.0..=1e6)
+                    .update_while_editing(update_while_editing);
+                    let response = ui.add(field);
+                    changed.set(changed.get() || response.changed());
+                    id.set(response.id);
+                    let _ = ui.button("next");
+                });
+            });
+            out.drop_without_applying_deltas();
+        };
+        let key = |key| Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        frame(vec![]);
+        ctx.memory_mut(|m| m.request_focus(id.get()));
+        for _ in 0..3 {
+            frame(vec![]);
+        }
+        assert!(
+            ctx.memory(|m| m.has_focus(id.get())),
+            "the field takes focus"
+        );
+        assert!(!changed.get(), "taking focus changes nothing");
+        if let Some(text) = typed {
+            frame(vec![Event::Key {
+                key: Key::A,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::COMMAND,
+            }]);
+            frame(vec![Event::Text(text.to_owned())]);
+        }
+        match leave {
+            Leave::Tab => frame(vec![key(Key::Tab)]),
+            Leave::Enter => frame(vec![key(Key::Enter)]),
+            Leave::Escape => frame(vec![key(Key::Escape)]),
+            Leave::Surrender => {
+                ctx.memory_mut(|m| m.surrender_focus(id.get()));
+                frame(vec![]);
+            }
+            Leave::ClickAway => {
+                let away = pos2(900.0, 900.0);
+                frame(vec![Event::PointerMoved(away)]);
+                for pressed in [true, false] {
+                    frame(vec![Event::PointerButton {
+                        pos: away,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    }]);
+                }
+            }
+        }
+        for _ in 0..3 {
+            frame(vec![]);
+        }
+        assert!(
+            !ctx.memory(|m| m.has_focus(id.get())),
+            "{leave:?} leaves the field"
+        );
+        drop(frame);
+        (value, sets, changed.get())
+    }
+
+    const LEAVES: [Leave; 5] = [
+        Leave::Tab,
+        Leave::Enter,
+        Leave::Escape,
+        Leave::Surrender,
+        Leave::ClickAway,
+    ];
+
+    /// SolidCraft: focus in and out without typing must not write the rounded display text
+    /// back (`12.345678901` shows as `12.3457` at speed 0.01, `0.1 / 25.4` as `0.0039`).
+    #[test]
+    fn leaving_an_untouched_field_keeps_its_value_bit_for_bit() {
+        for start in [12.345_678_901, 25.4 / 3.0, 100.000_000_01, 0.1 / 25.4, 0.1] {
+            for leave in LEAVES {
+                for update_while_editing in [true, false] {
+                    let (value, sets, changed) =
+                        focus_and_leave(start, 0.01, None, leave, update_while_editing);
+                    let case = format!(
+                        "{start:?}, {leave:?}, update_while_editing {update_while_editing}"
+                    );
+                    assert_eq!(value.to_bits(), start.to_bits(), "{case}: {value:?}");
+                    assert_eq!(sets, 0, "{case}: the setter is not called");
+                    assert!(!changed, "{case}: no change is reported");
+                }
+            }
+        }
+    }
+
+    /// SolidCraft: a typed value still applies, with a change, however the field is left
+    /// (Escape included: upstream applies the text one frame after it).
+    #[test]
+    fn a_typed_value_applies_when_the_field_is_left() {
+        for leave in LEAVES {
+            for update_while_editing in [true, false] {
+                let (value, sets, changed) = focus_and_leave(
+                    12.345_678_901,
+                    0.01,
+                    Some("12.5"),
+                    leave,
+                    update_while_editing,
+                );
+                let case = format!("{leave:?}, update_while_editing {update_while_editing}");
+                assert_eq!(value, 12.5, "{case}");
+                assert!(sets > 0, "{case}");
+                assert!(changed, "{case}");
+            }
+        }
+    }
+
+    /// SolidCraft: typed text that does not parse leaves the value as it was.
+    #[test]
+    fn text_that_does_not_parse_keeps_the_value() {
+        for leave in [Leave::Enter, Leave::Tab] {
+            let (value, _, changed) =
+                focus_and_leave(12.345_678_901, 0.01, Some("abc"), leave, true);
+            assert_eq!(value.to_bits(), 12.345_678_901_f64.to_bits(), "{leave:?}");
+            assert!(!changed, "{leave:?}");
+        }
+    }
+
+    /// SolidCraft: typing the rendered text again (after a different number) gives the exact
+    /// value the field was rendered from, not its rounded display text.
+    #[test]
+    fn retyping_the_rendered_text_restores_the_exact_value() {
+        use crate::{CentralPanel, Context, Event, Id, Key, Modifiers, RawInput};
+
+        let start: f64 = 12.345_678_901;
+        let ctx = Context::default();
+        let mut value = start;
+        let id = core::cell::Cell::new(Id::NULL);
+        let mut frame = |events: Vec<Event>| {
+            let input = RawInput {
+                events,
+                ..Default::default()
+            };
+            let out = ctx.run_ui(input, |ui| {
+                CentralPanel::default().show(ui, |ui| {
+                    id.set(ui.add(super::DragValue::new(&mut value).speed(0.01)).id);
+                });
+            });
+            out.drop_without_applying_deltas();
+        };
+        let select_all = || Event::Key {
+            key: Key::A,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::COMMAND,
+        };
+        frame(vec![]);
+        ctx.memory_mut(|m| m.request_focus(id.get()));
+        frame(vec![]);
+        frame(vec![select_all()]);
+        frame(vec![Event::Text("7".to_owned())]);
+        frame(vec![select_all()]);
+        frame(vec![Event::Text("12.3457".to_owned())]);
+        ctx.memory_mut(|m| m.surrender_focus(id.get()));
+        frame(vec![]);
+        frame(vec![]);
+        drop(frame);
+        assert_eq!(value.to_bits(), start.to_bits(), "{value:?}");
     }
 }

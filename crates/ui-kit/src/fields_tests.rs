@@ -1498,3 +1498,140 @@ fn a_track_number_adds_up_and_a_sign_adds_to_the_value_now() {
     assert_eq!(typed("1e-3+1", 0.0), Some(1.001));
     assert_eq!(typed("abc", 1.0), None);
 }
+
+/// A millimetre value shown in inches, `decimals` places.
+struct InchExpressions;
+
+impl Expressions for InchExpressions {
+    fn is_literal(&self, text: &str) -> bool {
+        self.parse_length_mm(text, 1.0 / 25.4).is_some()
+    }
+
+    fn is_unit(&self, unit: &str) -> bool {
+        ["", "in", "mm"].contains(&unit.trim())
+    }
+
+    fn complete(&self, _: &mut Ui, _: &egui::Response, _: &mut String) -> bool {
+        false
+    }
+
+    fn unit_scale(&self, _: &str) -> (f64, &'static str) {
+        (1.0 / 25.4, "in")
+    }
+
+    fn length_number(&self, mm: f64, _: &str, decimals: u8) -> String {
+        format!("{:.*}", usize::from(decimals), mm / 25.4)
+    }
+
+    fn parse_length_mm(&self, text: &str, scale: f64) -> Option<f64> {
+        parse_number(text).map(|n| n / scale)
+    }
+}
+
+const NUMBER_KINDS: [&str; 7] = ["number_preserving", "number", "compact_number", "length_mm", "bounded_length_mm", "length_in", "bounded_length_in"];
+
+/// Focus a number field, optionally type `typed`, leave it by `leave`; the value after and
+/// whether any frame reported a change.
+fn focus_and_leave_number(kind: &str, start: f64, typed: Option<&str>, leave: &str) -> (f64, bool) {
+    let ctx = context();
+    if kind.ends_with("_in") {
+        install_expressions(&ctx, std::sync::Arc::new(InchExpressions));
+    }
+    let mut value = start;
+    let id = std::cell::Cell::new(egui::Id::NULL);
+    let changed = std::cell::Cell::new(false);
+    let mut time = 0.0;
+    let mut draw = |events: Vec<egui::Event>| {
+        time += 0.1;
+        raw_frame(&ctx, egui::RawInput { time: Some(time), events, ..Default::default() }, |ui| {
+            ui.set_width(200.0);
+            let response = match kind {
+                "number_preserving" => number_field_preserving(ui, &mut value, 0.0..=1e6, 0.01, ""),
+                "number" => number_field(ui, &mut value, 0.0..=1e6, 0.01, ""),
+                "compact_number" => compact_number_field(ui, &mut value, 0.0..=1e6, 0.01, ""),
+                "length_mm" => length_field(ui, &mut value, "mm", 2),
+                "bounded_length_mm" => bounded_length_field(ui, &mut value, "mm", 2, 0.0..=1e6, 0.01),
+                "length_in" => length_field(ui, &mut value, "in", 4),
+                _ => bounded_length_field(ui, &mut value, "in", 4, 0.0..=1e6, 0.01),
+            };
+            id.set(response.id);
+            changed.set(changed.get() || response.changed());
+            let _ = ui.button("next");
+        });
+    };
+    draw(vec![]);
+    ctx.memory_mut(|m| m.request_focus(id.get()));
+    for _ in 0..3 {
+        draw(vec![]);
+    }
+    assert!(ctx.memory(|m| m.has_focus(id.get())), "{kind}: the field takes focus");
+    assert!(!changed.get(), "{kind}: taking focus changes nothing");
+    if let Some(text) = typed {
+        draw(vec![egui::Event::Key { key: egui::Key::A, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::COMMAND }]);
+        draw(vec![egui::Event::Text(text.to_owned())]);
+    }
+    match leave {
+        "tab" => draw(key(egui::Key::Tab)),
+        "enter" => draw(key(egui::Key::Enter)),
+        "escape" => draw(key(egui::Key::Escape)),
+        "surrender" => {
+            ctx.memory_mut(|m| m.surrender_focus(id.get()));
+            draw(vec![]);
+        }
+        _ => {
+            let away = egui::pos2(900.0, 900.0);
+            draw(vec![egui::Event::PointerMoved(away)]);
+            draw(pointer(away, true));
+            draw(pointer(away, false));
+        }
+    }
+    for _ in 0..3 {
+        draw(vec![]);
+    }
+    assert!(!ctx.memory(|m| m.has_focus(id.get())), "{kind}/{leave}: the field is left");
+    drop(draw);
+    (value, changed.get())
+}
+
+const LEAVES: [&str; 5] = ["tab", "click_away", "surrender", "enter", "escape"];
+
+#[test]
+fn leaving_a_number_field_without_typing_keeps_its_exact_value() {
+    // More precision than the field shows: 12.3457, 8.4667, 100.0 and 0.0039 in (0.1 mm) on screen.
+    for start in [12.345_678_901, 25.4 / 3.0, 100.000_000_01, 0.1, 0.1 / 25.4] {
+        for kind in NUMBER_KINDS {
+            for leave in LEAVES {
+                let (value, changed) = focus_and_leave_number(kind, start, None, leave);
+                assert_eq!(value.to_bits(), start.to_bits(), "{kind}/{leave}: {start:?} became {value:?}");
+                assert!(!changed, "{kind}/{leave}: {start:?} reports no change");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_typed_number_still_applies_when_the_field_is_left() {
+    for kind in NUMBER_KINDS {
+        for leave in ["enter", "tab"] {
+            let (value, changed) = focus_and_leave_number(kind, 12.345_678_901, Some("12.5"), leave);
+            let expected = if kind.ends_with("_in") { 12.5 * 25.4 } else { 12.5 };
+            assert!((value - expected).abs() < 1e-9, "{kind}/{leave}: {value:?}");
+            assert!(changed, "{kind}/{leave}: a typed value reports its change");
+        }
+        let (value, changed) = focus_and_leave_number(kind, 12.345_678_901, Some("abc"), "enter");
+        assert_eq!(value.to_bits(), 12.345_678_901_f64.to_bits(), "{kind}: text that does not parse");
+        assert!(!changed, "{kind}: text that does not parse reports no change");
+    }
+}
+
+/// A caller that keeps millimetres and edits an inch copy writes back only on a change, so an
+/// untouched field leaves the millimetres exact (0.1 mm used to become 0.09906 mm).
+#[test]
+fn an_untouched_field_over_a_converted_copy_keeps_the_stored_value() {
+    for leave in LEAVES {
+        let mm = 0.1_f64;
+        let (shown, changed) = focus_and_leave_number("number_preserving", mm / 25.4, None, leave);
+        let stored = if changed { shown * 25.4 } else { mm };
+        assert_eq!(stored.to_bits(), mm.to_bits(), "{leave}: {stored:?}");
+    }
+}
