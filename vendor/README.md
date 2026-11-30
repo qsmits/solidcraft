@@ -214,6 +214,13 @@ separate copy at `vendor/egui-wgpu` before egui was vendored as a whole):
   main window counts. `refused_for` says how long the main window has skipped its frames on a
   refused configure, which never reach the acquire.
 
+SolidCraft changes to egui_kittest (paths relative to `crates/egui_kittest`):
+
+- `src/wgpu.rs` (`default_wgpu_setup`): the test adapter selector returns `Ok(Some(adapter))`,
+  because the named adapter selector of the patched egui-wgpu (`src/setup.rs`) returns
+  `Result<Option<Adapter>, String>`. Without it egui_kittest does not build with its `wgpu`
+  feature against this tree.
+
 ## winit 0.30.13 (Apache-2.0, © The winit contributors, https://github.com/rust-windowing/winit)
 
 Original package sources from the 0.30.13 release, with the upstream licence retained. Example
